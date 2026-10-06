@@ -124,13 +124,68 @@ fn sanitize_name(s: &str) -> String {
         .to_string()
 }
 
-async fn run_export(config: Config, all_steps: bool) -> Result<()> {
+struct CliOptions {
+    export_mode: bool,
+    demo: bool,
+    all_steps: bool,
+    branch: Option<String>,
+}
+
+fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
+    let mut options = CliOptions {
+        export_mode: false,
+        demo: false,
+        all_steps: false,
+        branch: None,
+    };
+    let mut args = args.iter().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-e" | "--export" => options.export_mode = true,
+            "-d" | "--demo" => options.demo = true,
+            "--all-steps" => options.all_steps = true,
+            "-b" | "--branch" => {
+                let branch = args
+                    .next()
+                    .ok_or_else(|| anyhow!("{} requires a branch name", arg))?;
+                if branch.starts_with('-') {
+                    return Err(anyhow!("{} requires a branch name", arg));
+                }
+                options.branch = Some(branch.clone());
+            }
+            _ => {
+                if let Some(branch) = arg.strip_prefix("--branch=") {
+                    if branch.is_empty() {
+                        return Err(anyhow!("--branch requires a branch name"));
+                    }
+                    options.branch = Some(branch.to_string());
+                }
+            }
+        }
+    }
+
+    if options.branch.is_some() && !options.export_mode {
+        return Err(anyhow!("-b/--branch can only be used with -e/--export"));
+    }
+
+    Ok(options)
+}
+
+async fn run_export(
+    config: Config,
+    all_steps: bool,
+    branch_override: Option<String>,
+) -> Result<()> {
     use api::client::CircleCIClient;
     use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
     use std::sync::Arc;
 
-    let branch = git::get_current_branch()
-        .ok_or_else(|| anyhow!("Not on a git branch or not in a git repository"))?;
+    let branch = match branch_override {
+        Some(branch) => branch,
+        None => git::get_current_branch()
+            .ok_or_else(|| anyhow!("Not on a git branch or not in a git repository"))?,
+    };
 
     eprintln!("Fetching logs for branch: {}", branch);
 
@@ -192,6 +247,8 @@ async fn run_export(config: Config, all_steps: bool) -> Result<()> {
         .join(pipeline.number.to_string());
     std::fs::create_dir_all(&export_dir)
         .map_err(|e| anyhow!("Failed to create export directory: {}", e))?;
+    let export_dir = std::fs::canonicalize(&export_dir)
+        .map_err(|e| anyhow!("Failed to resolve export directory path: {}", e))?;
 
     let mp = Arc::new(MultiProgress::new());
     let bar_style = ProgressStyle::with_template(
@@ -374,11 +431,20 @@ async fn run_export(config: Config, all_steps: bool) -> Result<()> {
     }
 
     let exported = filenames.len();
-    let summary_rel = format!("ci-logs/{}/{}/summary.md", today, pipeline.number);
+    let summary_path = export_dir.join("summary.md");
     if errors > 0 {
-        eprintln!("{} failed job(s) exported, see {} ({} error(s)).", exported, summary_rel, errors);
+        eprintln!(
+            "{} failed job(s) exported, see {} ({} error(s)).",
+            exported,
+            summary_path.display(),
+            errors
+        );
     } else {
-        eprintln!("{} failed job(s) exported, see {}", exported, summary_rel);
+        eprintln!(
+            "{} failed job(s) exported, see {}",
+            exported,
+            summary_path.display()
+        );
     }
 
     Ok(())
@@ -388,12 +454,10 @@ async fn run_export(config: Config, all_steps: bool) -> Result<()> {
 async fn main() -> Result<()> {
     // Check for -e / --export flag before setting up the TUI
     let args: Vec<String> = std::env::args().collect();
-    let export_mode = args.iter().any(|a| a == "-e" || a == "--export");
-    let all_steps = args.iter().any(|a| a == "--all-steps");
-    // Demo mode: bundled sample pipelines, no credentials, no API calls
-    let demo = args.iter().any(|a| a == "-d" || a == "--demo");
+    let options = parse_cli_options(&args)?;
+    let demo = options.demo;
 
-    if export_mode && demo {
+    if options.export_mode && demo {
         eprintln!("Error: --export needs a real CircleCI token, so it cannot be used with --demo.");
         std::process::exit(1);
     }
@@ -415,8 +479,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    if export_mode {
-        if let Err(err) = run_export(config, all_steps).await {
+    if options.export_mode {
+        if let Err(err) = run_export(config, options.all_steps, options.branch).await {
             eprintln!("Error: {}", err);
             std::process::exit(1);
         }

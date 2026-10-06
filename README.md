@@ -110,6 +110,18 @@ calls, so it is safe to run anywhere. It serves the sample pipelines, workflows 
 jobs bundled in the binary, so the pipeline detail screen is populated too. Job logs
 need the API: opening one says so rather than showing an empty view.
 
+### Log Export
+
+Export failed job logs from the current branch, or select a branch explicitly:
+
+```bash
+circleci-tui -e
+circleci-tui -e -b feature/my-branch
+circleci-tui --export --branch feature/my-branch
+```
+
+The export reports the absolute path to its `summary.md` file. Use `--all-steps` to include logs for successful steps as well.
+
 ### Keyboard Shortcuts
 
 #### Navigation
