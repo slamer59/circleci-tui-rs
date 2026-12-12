@@ -40,7 +40,7 @@ confy = { version = "2.0", default-features = false, features = ["yaml_conf"] }
 # Utilities
 chrono = { version = "0.4.31", default-features = false, features = ["serde", "clock"] }
 url = "2.3"
-ansi-to-tui = "8.0"
+ansi-to-tui = "9.0"
 ratatui-core = "0.1"
 git2 = "0.21"
 arboard = "3.4"
