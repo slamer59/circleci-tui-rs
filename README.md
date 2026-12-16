@@ -118,9 +118,12 @@ Export failed job logs from the current branch, or select a branch explicitly:
 circleci-tui -e
 circleci-tui -e -b feature/my-branch
 circleci-tui --export --branch feature/my-branch
+circleci-tui -e -b feature/my-branch --all-jobs
 ```
 
-The export reports the absolute path to its `summary.md` file. Use `--all-steps` to include logs for successful steps as well.
+The export reports the absolute path to its `summary.md` file. Use `--all-jobs`
+to export full job logs from the latest pipeline regardless of job status. Add
+`--all-steps` to also write separate log files for successful steps.
 
 ### Keyboard Shortcuts
 

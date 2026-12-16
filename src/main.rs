@@ -127,6 +127,7 @@ fn sanitize_name(s: &str) -> String {
 struct CliOptions {
     export_mode: bool,
     demo: bool,
+    all_jobs: bool,
     all_steps: bool,
     branch: Option<String>,
 }
@@ -135,6 +136,7 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
     let mut options = CliOptions {
         export_mode: false,
         demo: false,
+        all_jobs: false,
         all_steps: false,
         branch: None,
     };
@@ -144,6 +146,7 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
         match arg.as_str() {
             "-e" | "--export" => options.export_mode = true,
             "-d" | "--demo" => options.demo = true,
+            "--all-jobs" => options.all_jobs = true,
             "--all-steps" => options.all_steps = true,
             "-b" | "--branch" => {
                 let branch = args
@@ -168,20 +171,21 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
     if options.branch.is_some() && !options.export_mode {
         return Err(anyhow!("-b/--branch can only be used with -e/--export"));
     }
+    if options.all_jobs && !options.export_mode {
+        return Err(anyhow!("--all-jobs can only be used with -e/--export"));
+    }
 
     Ok(options)
 }
 
-async fn run_export(
-    config: Config,
-    all_steps: bool,
-    branch_override: Option<String>,
-) -> Result<()> {
+async fn run_export(config: Config, options: CliOptions) -> Result<()> {
     use api::client::CircleCIClient;
     use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
     use std::sync::Arc;
 
-    let branch = match branch_override {
+    let all_jobs = options.all_jobs;
+    let all_steps = options.all_steps;
+    let branch = match options.branch {
         Some(branch) => branch,
         None => git::get_current_branch()
             .ok_or_else(|| anyhow!("Not on a git branch or not in a git repository"))?,
@@ -210,28 +214,44 @@ async fn run_export(
         pipeline.vcs.commit_subject
     );
 
-    let workflows = api
-        .get_workflows(&pipeline.id)
-        .await
-        .map_err(|e| anyhow!("Failed to fetch workflows: {}", e))?;
-
-    // Collect all failed jobs across all workflows: (workflow_name, job_name, job_number, status)
-    let mut failed_jobs: Vec<(String, String, u32, String)> = Vec::new();
-    for workflow in &workflows {
-        let (jobs, _) = api
-            .get_jobs(&workflow.id)
+    let mut export_jobs = Vec::new();
+    let mut workflow_page = None;
+    loop {
+        let (workflows, next_page) = api
+            .get_workflows_page(&pipeline.id, workflow_page.as_deref())
             .await
-            .map_err(|e| anyhow!("Failed to fetch jobs: {}", e))?;
+            .map_err(|e| anyhow!("Failed to fetch workflows: {}", e))?;
 
-        for job in jobs {
-            if job.status == "failed" || job.status == "error" {
-                failed_jobs.push((workflow.name.clone(), job.name, job.job_number, job.status));
+        for workflow in workflows {
+            let mut job_page = None;
+            loop {
+                let (jobs, next_page) = api
+                    .get_jobs_page(&workflow.id, job_page.as_deref())
+                    .await
+                    .map_err(|e| anyhow!("Failed to fetch jobs for {}: {}", workflow.name, e))?;
+
+                export_jobs.extend(
+                    jobs.into_iter()
+                        .filter(|job| all_jobs || matches!(job.status.as_str(), "failed" | "error"))
+                        .map(|job| (workflow.name.clone(), job)),
+                );
+
+                if next_page.is_none() {
+                    break;
+                }
+                job_page = next_page;
             }
         }
+
+        if next_page.is_none() {
+            break;
+        }
+        workflow_page = next_page;
     }
 
-    if failed_jobs.is_empty() {
-        eprintln!("No failed jobs found.");
+    let job_label = if all_jobs { "job" } else { "failed job" };
+    if export_jobs.is_empty() {
+        eprintln!("No {}s found.", job_label);
         return Ok(());
     }
 
@@ -260,23 +280,28 @@ async fn run_export(
     let done_style = ProgressStyle::with_template("  {prefix:.bold.green} - {msg}").unwrap();
 
     // Each task returns (job_filename, per-step filenames) on success
-    let handles: Vec<_> = failed_jobs
-        .iter()
-        .map(|(workflow_name, job_name, job_number, _status)| {
+    let handles: Vec<_> = export_jobs
+        .into_iter()
+        .map(|(workflow_name, job)| {
             let api = Arc::clone(&api);
             let mp = Arc::clone(&mp);
             let bar_style = bar_style.clone();
             let done_style = done_style.clone();
             let job_base = format!(
                 "{}-{}",
-                sanitize_name(workflow_name),
-                sanitize_name(job_name)
+                sanitize_name(&workflow_name),
+                sanitize_name(&job.name)
             );
+            let job_number = job.job_number;
+            let job_base = if all_jobs {
+                format!("{}-{}", job_base, job_number)
+            } else {
+                job_base
+            };
             let filename = format!("{}.log", job_base);
             let log_path = export_dir.join(&filename);
             let export_dir = export_dir.clone();
-            let job_number = *job_number;
-            let prefix = format!("{}/{}", workflow_name, job_name);
+            let prefix = format!("{}/{}", workflow_name, job.name);
 
             tokio::spawn(async move {
                 let pb = mp.add(ProgressBar::new(0));
@@ -416,14 +441,26 @@ async fn run_export(
             }))
             .collect::<Vec<_>>()
             .join("\n");
+        let (title, jobs_heading, log_intro, log_footer) = if all_jobs {
+            (
+                "CI Job Logs",
+                "Jobs",
+                "Each job's full log is listed with its per-step log files nested below it. Use `rtk log` to read the log files.",
+                "",
+            )
+        } else {
+            (
+                "CI Failures",
+                "Failed jobs",
+                "Each failed job's full log is listed with its per-step log files nested below it. Focus on the per-step logs first - ALWAYS  use `rtk log` for logs not `rtk grep` (e.g. `rtk log some.log`, `rtk cat somecat.txt`) to inspect them, since they're smaller and isolate the failing step.",
+                "Check the individual log files for details on each failure. You can use the checklist above to track your investigation and resolution of each issue.",
+            )
+        };
         let summary = format!(
-            "# CI Failures - Pipeline #{}\n\nBranch: `{}`\nCommit: {}\n\n## Failed jobs\n{}\n\n## Log files\nEach failed job's full log is listed with its per-step log files nested below it. Focus on the per-step logs first - ALWAYS  use `rtk log` for logs not `rtk grep` (e.g. `rtk log some.log`, `rtk cat somecat.txt`) to inspect them, since they're smaller and isolate the failing step.\n{}\nCheck the individual log files for details on each failure. You can use the checklist above to track your investigation and resolution of each issue.",
+            "# {title} - Pipeline #{}\n\nBranch: `{branch}`\nCommit: {}\n\n## {jobs_heading}\n{checklist}\n\n## Log files\n{log_intro}\n{file_list}\n{log_footer}",
             pipeline.number,
-            branch,
             pipeline.vcs.commit_subject,
-            checklist,
-            file_list,
-            );
+        );
         let summary_path = export_dir.join("summary.md");
         if let Err(e) = std::fs::write(&summary_path, &summary) {
             eprintln!("Warning: failed to write summary.md: {}", e);
@@ -434,15 +471,17 @@ async fn run_export(
     let summary_path = export_dir.join("summary.md");
     if errors > 0 {
         eprintln!(
-            "{} failed job(s) exported, see {} ({} error(s)).",
+            "{} {}(s) exported, see {} ({} error(s)).",
             exported,
+            job_label,
             summary_path.display(),
             errors
         );
     } else {
         eprintln!(
-            "{} failed job(s) exported, see {}",
+            "{} {}(s) exported, see {}",
             exported,
+            job_label,
             summary_path.display()
         );
     }
@@ -480,7 +519,7 @@ async fn main() -> Result<()> {
     };
 
     if options.export_mode {
-        if let Err(err) = run_export(config, options.all_steps, options.branch).await {
+        if let Err(err) = run_export(config, options).await {
             eprintln!("Error: {}", err);
             std::process::exit(1);
         }
@@ -556,4 +595,35 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli_options;
+
+    #[test]
+    fn all_jobs_is_opt_in_and_works_with_branch_selection() {
+        let args = ["circleci-tui", "-e", "-b", "test/totalenergieses"].map(String::from);
+        assert!(!parse_cli_options(&args).unwrap().all_jobs);
+
+        let args = [
+            "circleci-tui",
+            "-e",
+            "-b",
+            "test/totalenergieses",
+            "--all-jobs",
+        ]
+        .map(String::from);
+        let options = parse_cli_options(&args).unwrap();
+        assert!(options.export_mode);
+        assert!(options.all_jobs);
+        assert!(!options.all_steps);
+        assert_eq!(options.branch.as_deref(), Some("test/totalenergieses"));
+    }
+
+    #[test]
+    fn all_jobs_requires_export_mode() {
+        let args = ["circleci-tui", "--all-jobs"].map(String::from);
+        assert!(parse_cli_options(&args).is_err());
+    }
 }

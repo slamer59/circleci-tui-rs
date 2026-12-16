@@ -7,12 +7,21 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
+use url::form_urlencoded;
 
 /// CircleCI API v2 client
 pub struct CircleCIClient {
     client: reqwest::Client,
     base_url: String,
     project_slug: String,
+}
+
+fn paginated_url(mut url: String, page_token: Option<&str>) -> String {
+    if let Some(token) = page_token {
+        url.push_str("?page-token=");
+        url.extend(form_urlencoded::byte_serialize(token.as_bytes()));
+    }
+    url
 }
 
 /// Status mapping from CircleCI API to internal status
@@ -88,6 +97,7 @@ struct ActorResponse {
 #[derive(Debug, Deserialize)]
 struct WorkflowResponse {
     items: Vec<WorkflowItem>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,7 +121,7 @@ struct JobItem {
     id: String,
     name: String,
     status: String,
-    job_number: u32,
+    job_number: Option<u32>,
     started_at: Option<DateTime<Utc>>,
     stopped_at: Option<DateTime<Utc>>,
     #[serde(rename = "type")]
@@ -314,9 +324,17 @@ impl CircleCIClient {
     /// # Returns
     /// List of workflows for the pipeline
     pub async fn get_workflows(&self, pipeline_id: &str) -> Result<Vec<Workflow>, ApiError> {
-        let url = format!("{}/pipeline/{}/workflow", self.base_url, pipeline_id);
+        let (workflows, _) = self.get_workflows_page(pipeline_id, None).await?;
+        Ok(workflows)
+    }
 
-        // Make API request
+    pub(crate) async fn get_workflows_page(
+        &self,
+        pipeline_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<(Vec<Workflow>, Option<String>), ApiError> {
+        let url = format!("{}/pipeline/{}/workflow", self.base_url, pipeline_id);
+        let url = paginated_url(url, page_token);
         let response = self.client.get(&url).send().await?;
 
         // Check for errors
@@ -346,7 +364,7 @@ impl CircleCIClient {
             })
             .collect();
 
-        Ok(workflows)
+        Ok((workflows, workflow_response.next_page_token))
     }
 
     /// Fetch jobs for a workflow
@@ -376,14 +394,8 @@ impl CircleCIClient {
         workflow_id: &str,
         page_token: Option<&str>,
     ) -> Result<(Vec<Job>, Option<String>), ApiError> {
-        let mut url = format!("{}/workflow/{}/job", self.base_url, workflow_id);
-
-        // Add page token if provided
-        if let Some(token) = page_token {
-            url = format!("{}?page-token={}", url, token);
-        }
-
-        // Make API request
+        let url = format!("{}/workflow/{}/job", self.base_url, workflow_id);
+        let url = paginated_url(url, page_token);
         let response = self.client.get(&url).send().await?;
 
         // Check for errors
@@ -403,7 +415,9 @@ impl CircleCIClient {
         let jobs = job_response
             .items
             .into_iter()
-            .map(|item| {
+            .filter_map(|item| {
+                // Entries such as approvals have no numbered job to fetch logs for.
+                let job_number = item.job_number?;
                 // Calculate duration if both timestamps are available
                 let duration =
                     if let (Some(started), Some(stopped)) = (item.started_at, item.stopped_at) {
@@ -413,11 +427,11 @@ impl CircleCIClient {
                         None
                     };
 
-                Job {
+                Some(Job {
                     id: item.id,
                     name: item.name,
                     status: item.status,
-                    job_number: item.job_number,
+                    job_number,
                     workflow_id: workflow_id.to_string(),
                     started_at: item.started_at,
                     stopped_at: item.stopped_at,
@@ -425,7 +439,7 @@ impl CircleCIClient {
                     executor: ExecutorInfo {
                         executor_type: item.executor_type.unwrap_or_else(|| "unknown".to_string()),
                     },
-                }
+                })
             })
             .collect();
 
@@ -950,15 +964,46 @@ mod api_tests {
         }
 
         #[tokio::test]
+        async fn test_get_workflow_page_encodes_and_returns_tokens() {
+            let mut server = create_mock_server().await;
+            let client = create_test_client(&server);
+            let mut response = mock_workflow_response();
+            response["next_page_token"] = serde_json::json!("following-page");
+
+            let mock = server
+                .mock("GET", "/pipeline/pipe-001/workflow?page-token=a%2Bb%3D")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(response.to_string())
+                .create();
+
+            let (workflows, token) = client
+                .get_workflows_page("pipe-001", Some("a+b="))
+                .await
+                .unwrap();
+            mock.assert();
+            assert_eq!(workflows.len(), 2);
+            assert_eq!(token.as_deref(), Some("following-page"));
+        }
+
+        #[tokio::test]
         async fn test_get_jobs_success() {
             let mut server = create_mock_server().await;
             let client = create_test_client(&server);
+            let mut response = mock_job_response();
+            let approval = serde_json::json!({
+                "id": "approval-001",
+                "name": "approve",
+                "status": "on_hold",
+                "type": "approval"
+            });
+            response["items"].as_array_mut().unwrap().push(approval);
 
             let mock = server
                 .mock("GET", "/workflow/wf-001/job")
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(mock_job_response().to_string())
+                .with_body(response.to_string())
                 .create();
 
             let result = client.get_jobs("wf-001").await;
